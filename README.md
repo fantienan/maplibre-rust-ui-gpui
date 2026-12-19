@@ -116,6 +116,7 @@ $env:RUST_LOG = "debug"; mingw32-make run
 | `scripts/make-help.ps1` | `make help` 的中文帮助文本（带 BOM 的 UTF-8），由 Windows PowerShell 输出以避免乱码 |
 | `.cargo/config.toml` | `update-submodules` 命令别名，以及 Windows MSVC 调试构建的更大栈空间 |
 | `vendor/` | 第三方依赖：以 Git 子模块跟踪的 `maplibre-rust-ui`，以及本项目自行维护的 GPUI 补丁副本（`gpui`、`gpui_renderer_d3d11`、`gpui_platform_web`） |
+| `docs/zero-copy.md` | Windows 零拷贝地图显示方案：数据流、地图侧与 GPUI 补丁、原因记录、限制与待办 |
 | `crates/update-submodules/` | 工作区成员：基于 tracing 的子模块更新命令 |
 
 ## 地图显示与零拷贝
@@ -134,6 +135,8 @@ $env:RUST_LOG = "debug"; mingw32-make run
   后续可改为共享 fence 做 GPU 侧同步。
 - 渲染循环按需出帧：地图空闲时只轮询标志位，不产生渲染；加载、动画或手势进行中才持续出帧。
   底部状态栏显示地图帧率、界面帧率、单帧耗时与输入到新画面的延迟。
+
+更完整的方案说明、设计原因、GPUI 补丁清单与已知限制见 [docs/zero-copy.md](docs/zero-copy.md)。
 
 ## Git 子模块
 

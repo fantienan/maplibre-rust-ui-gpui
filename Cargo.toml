@@ -8,6 +8,10 @@ edition = "2024"
 [workspace.dependencies]
 dotenv-flow = "0.16"
 gpui-kit = "1.0.0"
+image = { version = "0.25", default-features = false }
+maplibre-rust-ui = "0.4.0"
+mln-rs-runtime = { version = "=0.0.21", default-features = false, features = ["d3d12"] }
+pollster = "0.4"
 tracing = "0.1.45"
 tracing-appender = "0.2.6"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
@@ -23,6 +27,10 @@ edition.workspace = true
 [dependencies]
 dotenv-flow.workspace = true
 gpui-kit.workspace = true
+image.workspace = true
+maplibre-rust-ui.workspace = true
+mln-rs-runtime.workspace = true
+pollster.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 tracing-subscriber.workspace = true
@@ -33,3 +41,14 @@ cfg_aliases.workspace = true
 [profile.release]
 codegen-units = 1
 lto = true
+
+# gpui-kit 的 Web 平台依赖 gpui_platform_web 0.3.0 把 unicode-properties 钉死在 =0.1.3，
+# 而 maplibre-rust-ui 依赖的 mln-rs-engine 要求 ^0.1.5，Cargo 在解析阶段就会冲突。
+# 这里用 vendor/gpui_platform_web（0.3.0 原样副本，仅把该要求放宽为 =0.1.5）打补丁；
+# 该 crate 只在 wasm 目标下参与编译，桌面构建不会编译它。
+[patch.crates-io]
+gpui_platform_web = { path = "vendor/gpui_platform_web" }
+# Windows 零拷贝方案需要给 GPUI 的 D3D11 渲染器增加 DXGI 共享纹理表面通道。
+# 这两个 crate 是 0.3.0 的本地补丁副本（gpui：scene.rs/window.rs；渲染器：共享纹理着色器与管线）。
+gpui = { path = "vendor/gpui" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

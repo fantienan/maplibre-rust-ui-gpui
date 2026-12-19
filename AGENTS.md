@@ -41,6 +41,11 @@ make run
 
 仓库是一个 Cargo 工作区，在根目录的 `Cargo.toml` 中声明。根包是 `src/` 下的桌面应用；辅助 crate 位于 `crates/` 下（例如 `crates/update-submodules`）。共享依赖的版本和特性应放在 `[workspace.dependencies]` 中，各成员通过 `workspace = true` 继承；不要在成员各自的清单中重复声明版本要求。工作区在根目录只有一个 `Cargo.lock`。使用 `make check`、`make test`、`make fmt-check` 或 `make clippy`（或 Cargo 的 `--workspace` 标志）来覆盖所有成员。
 
+## 地图与 GPUI 本地补丁
+
+- 地图显示实现在 `src/map.rs`：`maplibre-rust-ui` 走 `mln-rs-runtime` 的 `d3d12` 特性在 D3D12 上渲染，帧以 DXGI 共享纹理句柄交给 GPUI 的 D3D11 渲染器直接采样，没有 GPU→CPU 回读。修改显示链路时保持 `ExportKind::DxgiSharedHandle` 与 `CpuComplete` 的取帧/归还约定（当前保留当前帧与上一帧）。
+- `vendor/gpui` 与 `vendor/gpui_renderer_d3d11` 是自行维护的 0.3.0 补丁副本，由根 `Cargo.toml` 的 `[patch.crates-io]` 引用；它们不是上游原样代码，升级 GPUI 前先查看 `git diff` 或对照上游重新移植 `DxgiSharedTexture`、`Window::paint_surface`、`surface` 着色器与管线。`vendor/gpui_platform_web` 只放宽了 `unicode-properties` 的版本要求以解决依赖冲突。
+
 ## 日志与平台相关代码
 
 - 运行时配置集中在 `src/config.rs`（`Config::load`）中。它负责加载 `.env` 文件和环境变量；各功能模块接收一个 `Config` 值，而不是自行读取环境。根目录的 `.env` 将 `BIZ_WORKSPACE` 设置为被 Git 忽略的 `.maplibre-ui` 工作区。日志配置项（`MAPLIBRE_UI_LOG_DIR`、`MAPLIBRE_UI_LOG_FILE_PREFIX`、`MAPLIBRE_UI_LOG_LEVEL` 或 `RUST_LOG`、`MAPLIBRE_UI_LOG_MAX_FILES`）的记录见 `README.md`。

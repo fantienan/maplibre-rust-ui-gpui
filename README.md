@@ -3,7 +3,9 @@
 一个使用 [GPUI Kit](https://gpui-kit.com) 构建用户界面的 Rust 桌面应用脚手架，按照官方
 [入门指南](https://gpui-kit.com/zh-CN/docs/getting-started/) 初始化。
 GPUI Kit 把 GPUI、GPUI Base、带样式的 GPUI Component 组件库和默认图标打包成单个依赖。
-本项目是 Slint 版本的 GPUI 对应实现；当前窗口是计数器演示：点击 GPUI 按钮即可更新 Rust 端的状态。
+本项目是 Slint 版本的 GPUI 对应实现；当前窗口显示由 `maplibre-rust-ui` 渲染的 OpenFreeMap 地图，
+支持左键拖拽平移、滚轮缩放和右键拖拽旋转/俯仰。Windows 上采用 DXGI 共享纹理零拷贝显示：
+地图在 D3D12 上渲染，GPUI 的 D3D11 渲染器直接采样同一张纹理。
 
 ## 环境要求
 
@@ -105,15 +107,33 @@ $env:RUST_LOG = "debug"; mingw32-make run
 | --- | --- |
 | `Cargo.toml` | Cargo 工作区清单：根应用包、`crates/` 下的成员和共享依赖 |
 | `.env` | `src/config.rs` 读取的工作区路径；请按本地检出位置修改 |
-| `src/main.rs` | Rust 入口：加载配置与日志、打开 GPUI 窗口并渲染计数器视图 |
+| `src/main.rs` | Rust 入口：加载配置与日志、打开 GPUI 窗口并渲染地图视图（`MapView`） |
+| `src/map.rs` | 地图视图：`maplibre-rust-ui` 渲染、DXGI 共享纹理取帧与归还、GPUI 输入转发、性能统计 |
 | `src/config.rs` | 集中的 `Config`：加载 `.env` / 环境变量中的工作区与日志设置 |
 | `src/logging.rs` | 由 `Config` 构建的 `tracing` 订阅器：stderr 加按天滚动的日志文件 |
 | `build.rs` | 注册 `cfg_aliases` 平台别名 |
 | `Makefile` | 构建、运行、测试、检查、格式化和子模块命令的封装 |
 | `scripts/make-help.ps1` | `make help` 的中文帮助文本（带 BOM 的 UTF-8），由 Windows PowerShell 输出以避免乱码 |
 | `.cargo/config.toml` | `update-submodules` 命令别名，以及 Windows MSVC 调试构建的更大栈空间 |
-| `vendor/` | 以 Git 子模块形式跟踪的第三方依赖 |
+| `vendor/` | 第三方依赖：Slint 版本使用的子模块，以及本项目自行维护的 GPUI 补丁副本（`gpui`、`gpui_renderer_d3d11`、`gpui_platform_web`） |
 | `crates/update-submodules/` | 工作区成员：基于 tracing 的子模块更新命令 |
+
+## 地图显示与零拷贝
+
+`src/map.rs` 中的 `MapView` 负责地图显示，数据流如下：
+
+- 地图由 `maplibre-rust-ui 0.4.0` 渲染。根 `Cargo.toml` 直接依赖 `mln-rs-runtime 0.0.21` 并启用 `d3d12` 特性，
+  运行时在 Windows 上选择 D3D12 后端，以 `ExportKind::DxgiSharedHandle` 导出 BGRA8 的 DXGI 共享纹理句柄。
+- 每帧取回的 `AcquiredFrame` 会保留当前帧与上一帧（`HELD_FRAMES = 2`），更早的帧以 `CpuComplete` 归还给地图端，
+  避免 GPUI 仍在绘制时纹理被复用；视口尺寸变化时清空旧帧，等待新尺寸的纹理。
+- GPUI 侧由本地补丁副本支持：`vendor/gpui` 新增 `DxgiSharedTexture` / `DxgiSharedFence` 与
+  `Window::paint_surface`；`vendor/gpui_renderer_d3d11` 新增 `surface` 着色器与管线，通过
+  `ID3D11Device1::OpenSharedResource1` 打开共享纹理并直接采样。根 `Cargo.toml` 的 `[patch.crates-io]`
+  把这两个 crate 指向 `vendor/` 下的本地路径，升级 GPUI 时需要重新核对并移植这些补丁。
+- 整条路径没有 GPU→CPU 回读，也没有再次上传。目前同步方式固定为 `CpuComplete`（`producer_sync: None`），
+  后续可改为共享 fence 做 GPU 侧同步。
+- 渲染循环按需出帧：地图空闲时只轮询标志位，不产生渲染；加载、动画或手势进行中才持续出帧。
+  底部状态栏显示地图帧率、界面帧率、单帧耗时与输入到新画面的延迟。
 
 ## Git 子模块
 

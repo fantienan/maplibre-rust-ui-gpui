@@ -3,58 +3,12 @@
 
 mod config;
 mod logging;
+mod map;
 
 use config::Config;
-use gpui_kit::component::{
-    ActiveTheme,
-    button::{Button, ButtonVariants},
-    label::Label,
-};
 use gpui_kit::*;
-use tracing::{debug, info};
-
-/// 应用主窗口视图：持有计数器状态，每次状态变化后由 GPUI 重新渲染。
-struct AppWindow {
-    counter: i32,
-}
-
-impl AppWindow {
-    fn new() -> Self {
-        Self { counter: 42 }
-    }
-
-    /// 响应“增加计数”按钮：计数器加一，并记录调试日志。
-    fn increase_value(&mut self, cx: &mut Context<Self>) {
-        self.counter += 1;
-        debug!(counter = self.counter, "计数已增加");
-        cx.notify();
-    }
-}
-
-impl Render for AppWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_4()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(
-                Label::new(format!("计数1：{}", self.counter))
-                    .text_2xl()
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(
-                Button::new("increase-value")
-                    .primary()
-                    .label("增加计数")
-                    .on_click(cx.listener(|this, _, _, cx| this.increase_value(cx))),
-            )
-    }
-}
+use map::MapView;
+use tracing::info;
 
 fn main() {
     let config = Config::load();
@@ -80,7 +34,7 @@ fn main() {
         };
 
         info!("主窗口已初始化，进入事件循环");
-        open_window(options, cx, |_, cx| cx.new(|_| AppWindow::new())).detach_and_log_err(cx);
+        open_window(options, cx, |_, cx| cx.new(MapView::new)).detach_and_log_err(cx);
     });
 
     info!("事件循环已退出，正在关闭应用");

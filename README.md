@@ -3,7 +3,7 @@
 一个使用 [GPUI Kit](https://gpui-kit.com) 构建用户界面的 Rust 桌面应用脚手架，按照官方
 [入门指南](https://gpui-kit.com/zh-CN/docs/getting-started/) 初始化。
 GPUI Kit 把 GPUI、GPUI Base、带样式的 GPUI Component 组件库和默认图标打包成单个依赖。
-本项目是 Slint 版本的 GPUI 对应实现；当前窗口显示由 `maplibre-rust-ui` 渲染的 OpenFreeMap 地图，
+当前窗口显示由 `maplibre-rust-ui` 渲染的 OpenFreeMap 地图，
 支持左键拖拽平移、滚轮缩放和右键拖拽旋转/俯仰。Windows 上采用 DXGI 共享纹理零拷贝显示：
 地图在 D3D12 上渲染，GPUI 的 D3D11 渲染器直接采样同一张纹理。
 
@@ -115,7 +115,7 @@ $env:RUST_LOG = "debug"; mingw32-make run
 | `Makefile` | 构建、运行、测试、检查、格式化和子模块命令的封装 |
 | `scripts/make-help.ps1` | `make help` 的中文帮助文本（带 BOM 的 UTF-8），由 Windows PowerShell 输出以避免乱码 |
 | `.cargo/config.toml` | `update-submodules` 命令别名，以及 Windows MSVC 调试构建的更大栈空间 |
-| `vendor/` | 第三方依赖：Slint 版本使用的子模块，以及本项目自行维护的 GPUI 补丁副本（`gpui`、`gpui_renderer_d3d11`、`gpui_platform_web`） |
+| `vendor/` | 第三方依赖：以 Git 子模块跟踪的 `maplibre-rust-ui`，以及本项目自行维护的 GPUI 补丁副本（`gpui`、`gpui_renderer_d3d11`、`gpui_platform_web`） |
 | `crates/update-submodules/` | 工作区成员：基于 tracing 的子模块更新命令 |
 
 ## 地图显示与零拷贝

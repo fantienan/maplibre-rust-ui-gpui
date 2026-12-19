@@ -22,7 +22,7 @@ fn main() {
     application().with_assets(assets::Assets).run(|cx| {
         init(cx);
 
-        // 与 Slint 版本的窗口行为保持一致：启动后即最大化，占满当前屏幕的可用区域，
+        // 启动后即最大化，占满当前屏幕的可用区域，
         // 同时保留标题栏和任务栏，并非全屏。
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Maximized(Bounds::maximized(None, cx))),

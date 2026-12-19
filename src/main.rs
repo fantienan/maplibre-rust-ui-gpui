@@ -43,7 +43,7 @@ impl Render for AppWindow {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(
-                Label::new(format!("计数：{}", self.counter))
+                Label::new(format!("计数1：{}", self.counter))
                     .text_2xl()
                     .font_weight(FontWeight::SEMIBOLD),
             )

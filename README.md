@@ -3,9 +3,10 @@
 一个使用 [GPUI Kit](https://gpui-kit.com) 构建用户界面的 Rust 桌面应用脚手架，按照官方
 [入门指南](https://gpui-kit.com/zh-CN/docs/getting-started/) 初始化。
 GPUI Kit 把 GPUI、GPUI Base、带样式的 GPUI Component 组件库和默认图标打包成单个依赖。
-当前窗口显示由 `maplibre-rust-ui` 渲染的 OpenFreeMap 地图，
-支持左键拖拽平移、滚轮缩放和右键拖拽旋转/俯仰。Windows 上采用 DXGI 共享纹理零拷贝显示：
-地图在 D3D12 上渲染，GPUI 的 D3D11 渲染器直接采样同一张纹理。
+当前窗口显示由 `maplibre-rust-ui` 渲染的 OpenFreeMap 地图，地图占满整个窗口，
+支持左键拖拽平移、滚轮缩放和右键拖拽旋转/俯仰。地图上方悬浮着缩放级别显示、
+放大/缩小按钮与鼠标位置的经纬度读数（十进制度），右下角显示数据来源。
+Windows 上采用 DXGI 共享纹理零拷贝显示：地图在 D3D12 上渲染，GPUI 的 D3D11 渲染器直接采样同一张纹理。
 
 ## 环境要求
 
@@ -107,8 +108,11 @@ $env:RUST_LOG = "debug"; mingw32-make run
 | --- | --- |
 | `Cargo.toml` | Cargo 工作区清单：根应用包、`crates/` 下的成员和共享依赖 |
 | `.env` | `src/config.rs` 读取的工作区路径；请按本地检出位置修改 |
-| `src/main.rs` | Rust 入口：加载配置与日志、打开 GPUI 窗口并渲染地图视图（`MapView`） |
-| `src/map.rs` | 地图视图：`maplibre-rust-ui` 渲染、DXGI 共享纹理取帧与归还、GPUI 输入转发、性能统计 |
+| `src/main.rs` | Rust 入口：加载配置与日志、打开 GPUI 窗口并显示地图页面（`MapPage`） |
+| `src/pages/map.rs` | 地图页面：引用地图组件并让它占满整个窗口 |
+| `src/components/map/mod.rs` | 地图组件 `MapView`：`maplibre-rust-ui` 渲染、DXGI 共享纹理取帧与归还、性能统计 |
+| `src/components/map/input.rs` | 地图输入转发：鼠标拖动、滚轮、触控板手势与鼠标位置跟踪 |
+| `src/components/map/controls.rs` | 悬浮在地图上的控件：缩放级别、放大/缩小按钮、鼠标经纬度读数、数据来源 |
 | `src/config.rs` | 集中的 `Config`：加载 `.env` / 环境变量中的工作区与日志设置 |
 | `src/logging.rs` | 由 `Config` 构建的 `tracing` 订阅器：stderr 加按天滚动的日志文件 |
 | `build.rs` | 注册 `cfg_aliases` 平台别名 |
@@ -121,7 +125,7 @@ $env:RUST_LOG = "debug"; mingw32-make run
 
 ## 地图显示与零拷贝
 
-`src/map.rs` 中的 `MapView` 负责地图显示，数据流如下：
+`src/components/map/mod.rs` 中的 `MapView` 负责地图显示，数据流如下：
 
 - 地图由 `maplibre-rust-ui 0.4.0` 渲染。根 `Cargo.toml` 直接依赖 `mln-rs-runtime 0.0.21` 并启用 `d3d12` 特性，
   运行时在 Windows 上选择 D3D12 后端，以 `ExportKind::DxgiSharedHandle` 导出 BGRA8 的 DXGI 共享纹理句柄。
@@ -134,7 +138,7 @@ $env:RUST_LOG = "debug"; mingw32-make run
 - 整条路径没有 GPU→CPU 回读，也没有再次上传。目前同步方式固定为 `CpuComplete`（`producer_sync: None`），
   后续可改为共享 fence 做 GPU 侧同步。
 - 渲染循环按需出帧：地图空闲时只轮询标志位，不产生渲染；加载、动画或手势进行中才持续出帧。
-  底部状态栏显示地图帧率、界面帧率、单帧耗时与输入到新画面的延迟。
+  地图帧率、界面帧率、单帧耗时与输入到新画面的延迟每秒以 `DEBUG` 级别写入日志。
 
 更完整的方案说明、设计原因、GPUI 补丁清单与已知限制见 [docs/zero-copy.md](docs/zero-copy.md)。
 

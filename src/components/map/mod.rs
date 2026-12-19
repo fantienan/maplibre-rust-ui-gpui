@@ -1,4 +1,4 @@
-//! 地图视图：用 `maplibre-rust-ui` 在 D3D12 设备上离屏渲染，再把渲染好的
+//! 地图组件：用 `maplibre-rust-ui` 在 D3D12 设备上离屏渲染，再把渲染好的
 //! DXGI 共享纹理句柄直接交给打过补丁的 GPUI D3D11 渲染器采样显示。
 //!
 //! 整条路径没有 GPU→CPU 回读，也没有再次上传：地图渲染进共享纹理，GPUI 的
@@ -6,10 +6,18 @@
 //!
 //! `maplibre-rust-ui 0.4.0` 默认只启用 `webgpu` 特性，这里在 `Cargo.toml` 中
 //! 直接依赖 `mln-rs-runtime` 并打开 `d3d12` 特性，使运行时在 Windows 上选择
-//! D3D12 后端；`frame_shared(..., &[ExportKind::DxgiSharedHandle])` 会返回由
-//! D3D12 导出的、D3D11 可以直接打开的 BGRA8 共享纹理。
+//! D3D12 后端；以 `ExportKind::DxgiSharedHandle` 导出的 BGRA8 共享纹理可以
+//! 被 D3D11 直接打开。
+//!
+//! 目录内的分工：
+//! - 本文件：`MapView`，持有地图引擎与共享纹理，负责渲染循环与绘制；
+//! - `input.rs`：鼠标、滚轮与触控板手势监听，并跟踪鼠标位置；
+//! - `controls.rs`：悬浮在地图上的控件（缩放级别、放大/缩小按钮、经纬度读数、数据来源）。
 
-use std::collections::VecDeque;
+mod controls;
+mod input;
+
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -18,16 +26,25 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::component::label::Label;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use maplibre_rust_ui::component::{Component, Press};
-use maplibre_rust_ui::geo::ScreenCoordinate;
-use maplibre_rust_ui::gestures::{Input, Modes, PinchPhase};
-use maplibre_rust_ui::model::{Camera, Content, Event as MapEvent, Inputs, Options, Record};
-use maplibre_rust_ui::style::size::Size;
-use maplibre_rust_ui::{Phase, Viewport};
-use mln_runtime::{
-    AcquiredFrame, ConsumerSync, ExportKind, ExportedImage, FrameTextureKind, GpuSync, SyncKind,
+use maplibre_rust_ui::camera::{
+    MapProjection, MapView as DrawnView, constants as camera_constants,
 };
-use tracing::{debug, info, warn};
+use maplibre_rust_ui::geo::ScreenCoordinate;
+use maplibre_rust_ui::gestures::{Input, Modes, PointerKind};
+use maplibre_rust_ui::model::{
+    Animation, Camera, CameraChange, Command, Content, Event as MapEvent, Inputs, Options, Record,
+};
+use maplibre_rust_ui::style::constants::DEFAULT_MAX_ZOOM;
+use maplibre_rust_ui::style::geo::WrapMode;
+use maplibre_rust_ui::style::size::Size;
+use maplibre_rust_ui::{Engine, Phase, Pointer, Viewport};
+use mln_runtime::{
+    AcquiredFrame, ConsumerSync, Driver, ExportKind, ExportKinds, ExportedImage, ExportedRing,
+    FrameTextureKind, GpuSync, RenderTarget, SyncKind,
+};
+use tracing::{debug, error, info, warn};
+
+use controls::MapControls;
 
 /// 地图样式：OpenFreeMap 的 Liberty 风格，无需 API Key。
 const STYLE_URL: &str = "https://tiles.openfreemap.org/styles/liberty";
@@ -42,6 +59,10 @@ const STATS_WINDOW: Duration = Duration::from_secs(1);
 /// 宿主保留的已取回帧数量。GPUI 可能还在绘制上一帧，因此当前帧与上一帧都不立即归还，
 /// 多留一帧的缓冲避免地图端过早复用纹理。
 const HELD_FRAMES: usize = 2;
+/// 缩放按钮每次改变的级别数。
+const ZOOM_STEP: f64 = 1.0;
+/// 缩放按钮的过渡动画时长（毫秒）。
+const ZOOM_ANIMATION_MS: f64 = 220.0;
 
 /// 从地图取回的帧中提取 GPUI 可采样的 DXGI 共享纹理描述。
 fn shared_texture_from(acquired: &AcquiredFrame) -> Option<DxgiSharedTexture> {
@@ -62,9 +83,14 @@ fn shared_texture_from(acquired: &AcquiredFrame) -> Option<DxgiSharedTexture> {
     })
 }
 
-/// 地图视图：持有地图组件、共享纹理以及性能统计。
+/// 地图视图：持有地图引擎、共享纹理、当前画面视图以及性能统计。
 pub struct MapView {
-    component: Component,
+    /// 地图引擎；首次拿到视口尺寸后创建。
+    engine: Option<Engine>,
+    /// 地图声明（样式、初始相机、事件），用于创建引擎。
+    inputs: Inputs,
+    /// 宿主时钟的起点，引擎的所有时间戳都相对它计算。
+    epoch: Instant,
     /// 最近一帧的 DXGI 共享纹理描述，供 GPUI 渲染器直接采样。
     surface: Option<DxgiSharedTexture>,
     /// 已取回但尚未归还给地图的帧。持有它们可保证纹理在 GPUI 绘制期间不被复用。
@@ -87,6 +113,10 @@ pub struct MapView {
     pending_input_at: Option<Instant>,
     /// 地图最近一次上报的状态快照（相机、加载状态、归属信息等）。
     record: Option<Record>,
+    /// 最近一帧实际绘制的视图，用于读取实时缩放级别与换算屏幕坐标。
+    drawn: Option<DrawnView>,
+    /// 鼠标在地图区域内的位置（相对地图左上角的逻辑像素）。
+    cursor: Option<Point<Pixels>>,
 
     // 性能统计
     window_start: Instant,
@@ -122,11 +152,6 @@ impl MapView {
             options: Options::default(),
             events: vec![MapEvent::Load, MapEvent::Error],
         };
-        let mut component = Component::with_inputs(inputs);
-        let waker_flag = Arc::clone(&wake);
-        component.set_waker(Some(Arc::new(move || {
-            waker_flag.store(true, Ordering::Release);
-        })));
 
         let task = cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
@@ -138,7 +163,9 @@ impl MapView {
         });
 
         Self {
-            component,
+            engine: None,
+            inputs,
+            epoch: Instant::now(),
             surface: None,
             held: VecDeque::with_capacity(HELD_FRAMES + 1),
             gpu_error: None,
@@ -150,6 +177,8 @@ impl MapView {
             pinching: false,
             pending_input_at: None,
             record: None,
+            drawn: None,
+            cursor: None,
             window_start: Instant::now(),
             window_frames: 0,
             window_paints: 0,
@@ -167,6 +196,84 @@ impl MapView {
         }
     }
 
+    /// 当前的缩放级别。优先取最近一帧实际绘制的视图，其次是静止相机，最后是初始相机。
+    pub fn zoom_level(&self) -> f64 {
+        self.drawn
+            .as_ref()
+            .map(|view| view.camera.zoom)
+            .or_else(|| self.record.as_ref().map(|record| record.camera.zoom))
+            .unwrap_or(self.inputs.camera.zoom)
+    }
+
+    /// 鼠标位置对应的经纬度（十进制度），返回 `(经度, 纬度)`。
+    pub fn cursor_lng_lat(&self) -> Option<(f64, f64)> {
+        let cursor = self.cursor?;
+        let view = self.drawn.as_ref()?;
+        let projection = MapProjection::from_view(view).ok()?;
+        let pixel = ScreenCoordinate::new(
+            f64::from(f32::from(cursor.x)),
+            f64::from(f32::from(cursor.y)),
+        );
+        let lat_lng = projection
+            .lat_lng_for_pixel(&pixel, WrapMode::Wrapped)
+            .ok()?;
+        Some((lat_lng.longitude(), lat_lng.latitude()))
+    }
+
+    /// 地图数据来源（归属信息），尚未加载时为空字符串。
+    pub fn attribution(&self) -> &str {
+        self.record
+            .as_ref()
+            .map(|record| record.attribution.as_str())
+            .unwrap_or("")
+    }
+
+    /// 放大一级。
+    pub fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        self.zoom_by(ZOOM_STEP, cx);
+    }
+
+    /// 缩小一级。
+    pub fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        self.zoom_by(-ZOOM_STEP, cx);
+    }
+
+    /// 以缓动动画把缩放级别改变 `delta` 级，并限制在地图支持的范围内。
+    fn zoom_by(&mut self, delta: f64, cx: &mut Context<Self>) {
+        let current = self.zoom_level();
+        let target =
+            (current + delta).clamp(camera_constants::MIN_ZOOM, f64::from(DEFAULT_MAX_ZOOM));
+        if (target - current).abs() < 1e-6 {
+            return;
+        }
+        let at_ms = self.now_ms();
+        match self.engine.as_mut() {
+            Some(engine) => {
+                engine.command(
+                    Command::EaseTo(Animation {
+                        camera: CameraChange {
+                            zoom: Some(target),
+                            ..Default::default()
+                        },
+                        duration: Some(ZOOM_ANIMATION_MS),
+                    }),
+                    at_ms,
+                );
+            }
+            None => {
+                // 引擎尚未创建：直接更新初始相机，创建时即按新缩放级别显示。
+                self.inputs.camera.zoom = target;
+            }
+        }
+        self.note_input();
+        cx.notify();
+    }
+
+    /// 宿主时钟：从视图创建起经过的毫秒数。
+    fn now_ms(&self) -> f64 {
+        self.epoch.elapsed().as_secs_f64() * 1000.0
+    }
+
     /// 标记有新的输入需要处理，并记录延迟统计的起点。
     fn note_input(&mut self) {
         if self.pending_input_at.is_none() {
@@ -175,23 +282,52 @@ impl MapView {
         self.needs_frame = true;
     }
 
-    /// 把一次指针事件翻译为地图的 `Press`。
+    /// 把一次指针事件翻译为引擎的指针输入；地图可交互时同时交给手势识别。
     fn press(&mut self, phase: Phase, at: ScreenCoordinate, button: MouseButton, keys: Modifiers) {
         let secondary = button == MouseButton::Right;
         let modes = Modes {
             rotate: secondary,
             ..key_modes(keys)
         };
-        let press = Press {
+        let at_ms = self.now_ms();
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        engine.pointer(&Pointer {
             id: 0,
             phase,
             x: at.x,
             y: at.y,
             touch: false,
             secondary,
-            modes,
+            at_ms,
+        });
+        if !engine.interactive() {
+            return;
+        }
+        let position = ScreenCoordinate::new(at.x, at.y);
+        let input = match phase {
+            Phase::Down => Input::PointerDown {
+                id: 0,
+                kind: PointerKind::Mouse,
+                position,
+                modes,
+            },
+            Phase::Move => Input::PointerMove { id: 0, position },
+            Phase::Up => Input::PointerUp { id: 0, position },
+            Phase::Cancel => Input::PointerCancel { id: 0 },
         };
-        self.component.pointer(&press);
+        engine.gesture(input, at_ms);
+    }
+
+    /// 把滚轮或触控板手势交给地图；引擎尚未创建或地图不可交互时忽略。
+    fn gesture(&mut self, input: Input) {
+        let at_ms = self.now_ms();
+        if let Some(engine) = self.engine.as_mut()
+            && engine.interactive()
+        {
+            engine.gesture(input, at_ms);
+        }
     }
 
     /// 把一帧归还给地图端。宿主侧的读取视为已经完成，与 `AcquiredFrame` 的默认释放一致。
@@ -217,24 +353,78 @@ impl MapView {
             self.needs_frame = true;
             return;
         };
+        let now_ms = self.now_ms();
+
+        // 首次拿到视口尺寸时创建引擎：D3D12 渲染进 DXGI 共享纹理环，由独立线程驱动。
+        if self.engine.is_none() && self.gpu_error.is_none() {
+            let ring = ExportedRing {
+                depth: 3,
+                kinds: ExportKinds::of(&[ExportKind::DxgiSharedHandle]),
+                dma_buf_formats: Vec::new(),
+                android_hardware_buffer_usage: 0,
+                keep_depth: false,
+            };
+            let target = RenderTarget::Exported {
+                size: viewport.size,
+                ring,
+                device: None,
+            };
+            match Engine::new(
+                viewport,
+                now_ms,
+                self.inputs.clone(),
+                target,
+                Driver::CoreWorker,
+            ) {
+                Ok(mut engine) => {
+                    let waker_flag = Arc::clone(&self.wake);
+                    engine.set_waker(Some(Arc::new(move || {
+                        waker_flag.store(true, Ordering::Release);
+                    })));
+                    info!("地图引擎已创建");
+                    self.engine = Some(engine);
+                }
+                Err(message) => {
+                    error!(%message, "地图引擎初始化失败");
+                    self.gpu_error = Some(message);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        if engine.viewport() != viewport
+            && let Err(message) = engine.resize(viewport)
+        {
+            error!(%message, "地图视口调整失败");
+            self.gpu_error = Some(message);
+            cx.notify();
+            return;
+        }
 
         let render_start = Instant::now();
-        let frame = self
-            .component
-            .frame_shared(viewport, &[ExportKind::DxgiSharedHandle]);
+        let mut events = Vec::new();
+        let again = engine.frame(now_ms, &HashMap::new(), &mut events);
         let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
-        self.again = frame.again;
-        for post in &frame.posts {
-            match post.event {
+        self.again = again;
+        for event in &events {
+            match event {
                 MapEvent::Load => info!("地图样式与可见瓦片已加载"),
-                MapEvent::Error => warn!(data = %post.data, "地图报告错误"),
+                MapEvent::Error => warn!("地图报告错误"),
                 other => debug!(event = ?other, "地图事件"),
             }
         }
-        self.record = self.component.record();
+        if let Some(refusal) = engine.take_refusal() {
+            warn!(%refusal, "地图拒绝了当前画面");
+        }
+        self.record = Some(engine.record());
+        self.drawn = engine.drawn_view().cloned();
+        let image = engine.take_frame();
 
         let mut image_ready = false;
-        if let Some(acquired) = frame.image {
+        if let Some(acquired) = image {
             match shared_texture_from(&acquired) {
                 Some(texture) => {
                     self.surface = Some(texture);
@@ -325,7 +515,7 @@ impl MapView {
         if let Some(texture) = self.surface {
             window.paint_surface(bounds, texture);
         }
-        listen(cx.entity(), hitbox, window);
+        input::listen(cx.entity(), hitbox, window);
     }
 }
 
@@ -333,33 +523,14 @@ impl Render for MapView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let map = cx.entity();
-
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                Label::new("MapLibre 地图验证")
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(
-                Label::new("左键拖拽平移 · 滚轮缩放 · 右键拖拽旋转/俯仰")
-                    .text_sm()
-                    .text_color(theme.muted_foreground),
-            );
-
         let has_surface = self.surface.is_some();
-        let map_area = div()
+
+        div()
             .relative()
-            .flex_1()
-            .w_full()
+            .size_full()
             .overflow_hidden()
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .child(
                 canvas(
                     |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
@@ -382,232 +553,17 @@ impl Render for MapView {
                 area.child(
                     div()
                         .absolute()
+                        .top_0()
+                        .left_0()
                         .size_full()
                         .flex()
                         .items_center()
                         .justify_center()
                         .child(Label::new(message).text_color(color)),
                 )
-            });
-
-        let camera_line = match &self.record {
-            Some(record) => format!(
-                "中心 {:.4}, {:.4} · 缩放 {:.2} · 方位 {:.1}° · 俯仰 {:.1}° · {}",
-                record.camera.center[0],
-                record.camera.center[1],
-                record.camera.zoom,
-                record.camera.bearing,
-                record.camera.pitch,
-                if record.loaded {
-                    "已加载"
-                } else {
-                    "加载中"
-                }
-            ),
-            None => "等待地图初始化".to_string(),
-        };
-        let perf_line = format!(
-            "地图 {:.0} 帧/秒 · 界面 {:.0} 帧/秒 · 单帧耗时 {:.1} 毫秒（地图渲染，DXGI 共享纹理零拷贝）",
-            self.map_fps, self.ui_fps, self.avg_frame_ms
-        );
-        let latency_line = match (self.latency_last_ms, self.latency_avg_ms) {
-            (Some(last), Some(avg)) => {
-                format!(
-                    "输入到新画面：最近 {last:.1} 毫秒 · 均值 {avg:.1} 毫秒 · 峰值 {:.1} 毫秒",
-                    self.latency_max_ms
-                )
-            }
-            _ => "输入到新画面：尚无操作".to_string(),
-        };
-        let failure_line = self
-            .record
-            .as_ref()
-            .and_then(|record| record.failure.clone())
-            .or_else(|| self.gpu_error.clone());
-        let attribution = self
-            .record
-            .as_ref()
-            .map(|record| record.attribution.clone())
-            .unwrap_or_default();
-        let attribution_line = if attribution.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "数据来源：{}",
-                attribution.chars().take(160).collect::<String>()
-            )
-        };
-
-        let mut footer = div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap_1()
-            .px_4()
-            .py_3()
-            .border_t_1()
-            .border_color(theme.border)
-            .bg(theme.status_bar)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .child(Label::new(perf_line).text_sm())
-                    .child(
-                        Label::new(latency_line)
-                            .text_sm()
-                            .text_color(theme.muted_foreground),
-                    ),
-            )
-            .child(
-                Label::new(camera_line)
-                    .text_sm()
-                    .text_color(theme.muted_foreground),
-            );
-        if let Some(failure) = failure_line {
-            footer = footer.child(
-                Label::new(format!("错误：{failure}"))
-                    .text_sm()
-                    .text_color(theme.danger),
-            );
-        }
-        if !attribution_line.is_empty() {
-            footer = footer.child(
-                Label::new(attribution_line)
-                    .text_xs()
-                    .text_color(theme.muted_foreground),
-            );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
-            .child(header)
-            .child(map_area)
-            .child(footer)
+            })
+            .child(MapControls::new(cx.entity()))
     }
-}
-
-/// 把鼠标、滚轮和触控板双指手势交给地图，逻辑与官方 GPUI 宿主一致。
-fn listen(view: Entity<MapView>, hitbox: Hitbox, window: &mut Window) {
-    let origin = hitbox.bounds.origin;
-    let at = move |position: Point<Pixels>| {
-        let at = position - origin;
-        ScreenCoordinate::new(f64::from(f32::from(at.x)), f64::from(f32::from(at.y)))
-    };
-    window.on_mouse_event({
-        let (view, hitbox) = (view.clone(), hitbox.clone());
-        move |event: &MouseDownEvent, phase, window, cx: &mut App| {
-            if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
-                return;
-            }
-            // 左键拖动平移，右键拖动旋转和俯仰，其余按键与地图无关。
-            if !matches!(event.button, MouseButton::Left | MouseButton::Right) {
-                return;
-            }
-            view.update(cx, |view, cx| {
-                if view.pressed.is_none() {
-                    view.pressed = Some(event.button);
-                    view.note_input();
-                    view.press(
-                        Phase::Down,
-                        at(event.position),
-                        event.button,
-                        event.modifiers,
-                    );
-                    cx.notify();
-                }
-            });
-        }
-    });
-    window.on_mouse_event({
-        let view = view.clone();
-        move |event: &MouseMoveEvent, phase, _, cx: &mut App| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
-            view.update(cx, |view, cx| {
-                if let Some(button) = view.pressed {
-                    view.note_input();
-                    view.press(Phase::Move, at(event.position), button, event.modifiers);
-                    cx.notify();
-                }
-            });
-        }
-    });
-    window.on_mouse_event({
-        let view = view.clone();
-        move |event: &MouseUpEvent, phase, _, cx: &mut App| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
-            view.update(cx, |view, cx| {
-                if view.pressed == Some(event.button) {
-                    view.pressed = None;
-                    view.note_input();
-                    view.press(Phase::Up, at(event.position), event.button, event.modifiers);
-                    cx.notify();
-                }
-            });
-        }
-    });
-    window.on_mouse_event({
-        let (view, hitbox) = (view.clone(), hitbox.clone());
-        move |event: &ScrollEvent, phase, window, cx: &mut App| {
-            if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
-                return;
-            }
-            // GPUI 中滚动 y 为正表示向上滚，对应地图放大。
-            // 行模式是滚轮的刻度（每格三分之一级，带缓动），像素模式是触控板或高精度滚轮（每 300 像素一级）。
-            let (discrete, zoom) = match event.delta {
-                ScrollDelta::Pixels(delta) => (false, f64::from(f32::from(delta.y)) / 300.0),
-                ScrollDelta::Lines(delta) => (true, f64::from(delta.y) / 3.0),
-            };
-            let pan = ScreenCoordinate::new(0.0, 0.0);
-            let input = Input::Delta {
-                position: at(event.position),
-                discrete,
-                pan,
-                zoom,
-                bearing: 0.0,
-                pitch: 0.0,
-            };
-            view.update(cx, |view, cx| {
-                view.component.gesture(input);
-                view.note_input();
-                cx.notify();
-            });
-        }
-    });
-    window.on_mouse_event(move |event: &PinchEvent, phase, window, cx: &mut App| {
-        if phase != DispatchPhase::Bubble {
-            return;
-        }
-        view.update(cx, |view, cx| {
-            let pinch_phase = match event.phase {
-                TouchPhase::Started if hitbox.is_hovered(window) => PinchPhase::Begin,
-                TouchPhase::Moved if view.pinching => PinchPhase::Update,
-                TouchPhase::Ended if view.pinching => PinchPhase::End,
-                TouchPhase::Cancelled if view.pinching => PinchPhase::Cancel,
-                _ => return,
-            };
-            view.pinching = matches!(pinch_phase, PinchPhase::Begin | PinchPhase::Update);
-            let scale = 1.0 + f64::from(event.delta);
-            view.component.gesture(Input::Pinch {
-                center: at(event.position),
-                scale,
-                rotation: 0.0,
-                phase: pinch_phase,
-            });
-            view.note_input();
-            cx.notify();
-        });
-    });
 }
 
 /// 键盘修饰键对拖动的影响：Control 旋转与俯仰，Shift 框选缩放（双击时缩小）。

@@ -1,13 +1,14 @@
 // 在 Windows 发布构建中隐藏控制台窗口，例如用户从文件管理器启动应用时。
 #![cfg_attr(windows_gui, windows_subsystem = "windows")]
 
+mod components;
 mod config;
 mod logging;
-mod map;
+mod pages;
 
 use config::Config;
 use gpui_kit::*;
-use map::MapView;
+use pages::map::MapPage;
 use tracing::info;
 
 fn main() {
@@ -34,7 +35,7 @@ fn main() {
         };
 
         info!("主窗口已初始化，进入事件循环");
-        open_window(options, cx, |_, cx| cx.new(MapView::new)).detach_and_log_err(cx);
+        open_window(options, cx, |_, cx| cx.new(MapPage::new)).detach_and_log_err(cx);
     });
 
     info!("事件循环已退出，正在关闭应用");

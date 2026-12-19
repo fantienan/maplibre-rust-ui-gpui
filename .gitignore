@@ -1,0 +1,17 @@
+# 由 Cargo 生成，包含编译产物和可执行文件
+/target/
+/crates/*/target/
+
+# 运行时工作区（日志及其他本地应用数据）
+/.maplibre-ui/
+
+# 本地 DSH 记忆数据库（包含会话数据，不属于项目）
+/.dsh-meow/
+
+# 其他版本控制系统
+/.jj/
+/.hg/
+/.pijul/
+
+# rustfmt 生成的备份文件
+**/*.rs.bk

@@ -1,0 +1,3 @@
+[submodule "vendor/maplibre-rust-ui"]
+	path = vendor/maplibre-rust-ui
+	url = https://github.com/birkskyum/maplibre-rust-ui.git

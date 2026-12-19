@@ -1,0 +1,15 @@
+[alias]
+# 同步、初始化并更新所有 git 子模块（见 crates/update-submodules）。
+# 额外参数会转发给该工具，例如 `cargo update-submodules --remote`。
+update-submodules = "run --quiet -p update-submodules --"
+
+[target.x86_64-pc-windows-msvc]
+# 增大默认栈大小，避免调试构建时栈空间不足。该值与 Linux 的默认值一致。
+rustflags = [
+    "-C", "link-arg=/STACK:8000000"
+]
+[target.aarch64-pc-windows-msvc]
+# 增大默认栈大小，避免调试构建时栈空间不足。该值与 Linux 的默认值一致。
+rustflags = [
+    "-C", "link-arg=/STACK:8000000"
+]
